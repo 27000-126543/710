@@ -111,26 +111,36 @@ export class DataSourceController {
   }
 
   @Post(':id/collect')
-  @ApiOperation({ summary: '手动触发采集（写入MongoDB舆情原文，无效配置返回失败原因）' })
+  @ApiOperation({ summary: '手动触发采集（真实GET抓取目标URL正文，写入MongoDB；失败分类返回，成功才更新统计）' })
   @ApiParam({ name: 'id', description: '数据源ID' })
   @ApiOkResponse({
-    description: '采集结果（成功含insertedCount/sampleTitles，失败含failedReasons）',
+    description:
+      '采集结果。success=false 时 failureKind ∈ {unreachable 地址不可达, http_status_error HTTP异常, empty_content 内容为空/非文本, write_failed 写入失败, config_invalid 配置无效}',
     schema: {
       allOf: [
         {
           properties: {
-            success: { type: 'boolean', description: '是否成功' },
+            success: { type: 'boolean', description: '是否成功（成功才会写入舆情并更新统计）' },
             message: { type: 'string', description: '结果描述' },
-            insertedCount: { type: 'number', description: '成功写入MongoDB的舆情数量（成功时返回）' },
+            failureKind: {
+              type: 'string',
+              enum: ['unreachable', 'http_status_error', 'empty_content', 'write_failed', 'config_invalid'],
+              description:
+                '失败分类: unreachable=地址不可达(网络/DNS/SSL/超时), http_status_error=HTTP 4xx/5xx, empty_content=响应为空或非文本或提取失败, write_failed=MongoDB写入失败, config_invalid=配置校验失败',
+            },
+            insertedCount: {
+              type: 'number',
+              description: '成功写入MongoDB的舆情数量（仅成功时返回）',
+            },
             failedReasons: {
               type: 'array',
               items: { type: 'string' },
-              description: '失败原因列表（失败时返回）',
+              description: '失败原因明细列表（失败时返回）',
             },
             sampleTitles: {
               type: 'array',
               items: { type: 'string' },
-              description: '前3条采集的舆情标题示例（成功时返回）',
+              description: '采集到的舆情标题示例（成功时返回）',
             },
           },
         },

@@ -586,6 +586,49 @@ export class DataSourceService {
     return opinions;
   }
 
+  private buildOpinionFromFetched(
+    dataSource: DataSource,
+    fetched: {
+      finalUrl?: string;
+      extractedTitle: string;
+      extractedText: string;
+      rawBody?: string;
+    },
+  ): CreateOpinionDto {
+    const templates =
+      SAMPLE_TEMPLATES[dataSource.type] || SAMPLE_TEMPLATES[SourceTypeEnum.OTHER];
+    const regionIdx = Math.floor(Math.random() * templates.regions.length);
+    const region = templates.regions[regionIdx] || { code: '110000', name: '北京市' };
+
+    const cleanText = fetched.extractedText.replace(/\r/g, '').slice(0, 10000);
+    let cleanTitle = fetched.extractedTitle.trim();
+    if (!cleanTitle) {
+      cleanTitle = cleanText.replace(/\s+/g, ' ').slice(0, 80);
+    }
+    cleanTitle = cleanTitle.slice(0, 200);
+
+    return {
+      title: cleanTitle,
+      content: cleanText,
+      sourceType: dataSource.type,
+      sourceName: dataSource.name,
+      sourceUrl: fetched.finalUrl || dataSource.url,
+      author: '采集机器人',
+      publishTime: new Date().toISOString(),
+      regionCode: region.code,
+      regionName: region.name,
+      images: [],
+      rawData: {
+        dataSourceId: dataSource.id,
+        dataSourceCode: dataSource.code,
+        fetchedAt: new Date().toISOString(),
+        charset: 'utf-8',
+        finalUrl: fetched.finalUrl,
+        htmlSize: (fetched.rawBody || '').length,
+      },
+    };
+  }
+
   async triggerCollect(id: number): Promise<CollectResult> {
     const dataSource = await this.findOne(id);
 
@@ -597,43 +640,87 @@ export class DataSourceService {
       return {
         success: false,
         message: `数据源 [${dataSource.name}] 配置无效，采集终止`,
+        failureKind: 'config_invalid',
         failedReasons: validationErrors,
       };
     }
 
     const config = (dataSource.config || {}) as Record<string, any>;
-    const timeoutMs = Math.min(Math.max(Number(config.timeoutMs || 8000), 2000), 30000);
-
-    this.logger.log(
-      `开始探测数据源 [${dataSource.name}] (ID: ${id}) 地址可达性: ${dataSource.url}`,
+    const timeoutMs = Math.min(
+      Math.max(Number(config.timeoutMs || 10000), 2000),
+      30000,
     );
 
-    const probe = await this.probeUrlReachable(dataSource.url, timeoutMs);
-    if (!probe.ok) {
+    this.logger.log(
+      `开始GET抓取数据源 [${dataSource.name}] (ID: ${id}) 正文: ${dataSource.url}`,
+    );
+
+    const fetched = await this.httpFetchText(dataSource.url, timeoutMs);
+    if (!fetched.ok) {
       this.logger.warn(
-        `数据源 [${dataSource.name}] 地址探测失败: ${probe.detail}`,
+        `数据源 [${dataSource.name}] 抓取失败[${fetched.failureKind}]: ${fetched.detail}`,
       );
+      const reasons: string[] = [
+        `目标地址: ${fetched.finalUrl || dataSource.url}`,
+        `探测结果: ${fetched.detail}`,
+      ];
+      if (fetched.httpStatus !== undefined) {
+        reasons.push(`HTTP 状态码: ${fetched.httpStatus}`);
+      }
+      if (fetched.failureKind === 'unreachable') {
+        reasons.push('建议检查: DNS解析/网络连通性/防火墙/端口/SSL证书');
+      } else if (fetched.failureKind === 'http_status_error') {
+        reasons.push('建议检查: 目标资源是否存在/接口是否限流/权限是否足够');
+      } else if (fetched.failureKind === 'empty_content') {
+        reasons.push('建议检查: 目标是否返回JS渲染空壳/是否返回二进制内容');
+      }
       return {
         success: false,
-        message: `数据源 [${dataSource.name}] 地址无法访问，采集终止`,
+        message: `数据源 [${dataSource.name}] ${
+          fetched.failureKind === 'unreachable'
+            ? '地址不可达'
+            : fetched.failureKind === 'http_status_error'
+              ? 'HTTP返回异常'
+              : fetched.failureKind === 'empty_content'
+                ? '响应内容为空或无法解析'
+                : '采集失败'
+        }，未写入任何数据`,
+        failureKind: fetched.failureKind,
+        failedReasons: reasons,
+      };
+    }
+
+    if (!fetched.extractedText || !fetched.extractedTitle) {
+      return {
+        success: false,
+        message: `数据源 [${dataSource.name}] 响应已读取但未提取到有效正文`,
+        failureKind: 'empty_content',
         failedReasons: [
-          `目标地址: ${dataSource.url}`,
-          `探测结果: ${probe.detail}`,
-          '请检查网络连通性、域名解析、目标服务状态以及采集地址是否填写正确',
+          `目标地址: ${fetched.finalUrl || dataSource.url}`,
+          '正文提取结果为空，请确认页面是否为纯JS渲染、要求登录、或返回非文本内容',
         ],
       };
     }
 
     this.logger.log(
-      `数据源 [${dataSource.name}] 地址探测通过(${probe.detail})，开始生成舆情`,
+      `数据源 [${dataSource.name}] 正文抓取成功(${fetched.detail}, ${(fetched.rawBody || '').length}字节)，准备写入 MongoDB`,
     );
 
-    const targetCount = Math.min(Number(config.mockCount || config.pageSize || 10), 50);
-    const realCount = Math.max(1, Math.floor(targetCount));
-
     try {
-      const mockOpinions = this.generateMockOpinions(dataSource, realCount);
-      const { insertedCount, items } = await this.opinionService.batchCreate(mockOpinions);
+      const opinionDto = this.buildOpinionFromFetched(dataSource, fetched);
+      const { insertedCount, items } = await this.opinionService.batchCreate([opinionDto]);
+
+      if (insertedCount < 1) {
+        return {
+          success: false,
+          message: `数据源 [${dataSource.name}] 写入MongoDB返回0条，数据未持久化`,
+          failureKind: 'write_failed',
+          failedReasons: [
+            `目标地址: ${fetched.finalUrl || dataSource.url}`,
+            'OpinionService.batchCreate 返回 insertedCount=0',
+          ],
+        };
+      }
 
       dataSource.lastCollectAt = new Date();
       dataSource.collectCountToday = (dataSource.collectCountToday || 0) + insertedCount;
@@ -642,25 +729,29 @@ export class DataSourceService {
       const sampleTitles = items.slice(0, 3).map((o) => o.title);
 
       this.logger.log(
-        `数据源 [${dataSource.name}] 采集完成，成功写入 ${insertedCount} 条舆情到 MongoDB`,
+        `数据源 [${dataSource.name}] 采集完成，成功写入 ${insertedCount} 条舆情到 MongoDB，并已更新 lastCollectAt/collectCountToday`,
       );
 
       return {
         success: true,
-        message: `数据源 [${dataSource.name}] 采集成功(${probe.detail})，共写入 ${insertedCount} 条舆情原文`,
+        message: `数据源 [${dataSource.name}] 采集成功(${fetched.detail})，共写入 ${insertedCount} 条真实正文舆情`,
         insertedCount,
         sampleTitles,
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.logger.error(
-        `数据源 [${dataSource.name}] 采集异常: ${errMsg}`,
+        `数据源 [${dataSource.name}] 写入MongoDB异常: ${errMsg}`,
         err instanceof Error ? err.stack : undefined,
       );
       return {
         success: false,
-        message: `数据源 [${dataSource.name}] 采集过程中发生错误: ${errMsg}`,
-        failedReasons: [errMsg],
+        message: `数据源 [${dataSource.name}] 写入舆情存储失败，未更新统计`,
+        failureKind: 'write_failed',
+        failedReasons: [
+          `目标地址: ${fetched.finalUrl || dataSource.url}`,
+          `MongoDB写入异常: ${errMsg}`,
+        ],
       };
     }
   }
