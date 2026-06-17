@@ -602,11 +602,9 @@ export class DailyReportService {
       qb.setParameter('regionCode', regionCode);
     }
 
-    qb.addOrderBy('report.reportDate', 'ASC').addOrderBy(
-      'report.regionCode',
-      'ASC',
-      'NULLS FIRST',
-    );
+    qb.addOrderBy('report.reportDate', 'ASC')
+      .addOrderBy('(CASE WHEN report.regionCode IS NULL THEN 0 ELSE 1 END)', 'ASC')
+      .addOrderBy('report.regionCode', 'ASC');
 
     const reports = await qb.getMany();
 

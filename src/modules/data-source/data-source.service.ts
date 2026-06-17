@@ -3,6 +3,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Brackets } from 'typeorm';
 import * as http from 'http';
 import * as https from 'https';
+import { IncomingMessage } from 'http';
 import { DataSource } from './entities/data-source.entity';
 import { CreateDataSourceDto } from './dto/create-data-source.dto';
 import { UpdateDataSourceDto } from './dto/update-data-source.dto';
@@ -15,11 +16,19 @@ import { OpinionService } from '../opinion/opinion.service';
 import { CreateOpinionDto } from '../opinion/dto/create-opinion.dto';
 import { SourceTypeEnum } from '../../common/enums';
 
+export type CollectFailureKind =
+  | 'unreachable'
+  | 'http_status_error'
+  | 'empty_content'
+  | 'write_failed'
+  | 'config_invalid';
+
 export interface CollectResult {
   success: boolean;
   message: string;
   insertedCount?: number;
   failedReasons?: string[];
+  failureKind?: CollectFailureKind;
   sampleTitles?: string[];
 }
 
@@ -237,76 +246,254 @@ export class DataSourceService {
     return this.dataSourceRepository.save(dataSource);
   }
 
-  private async probeUrlReachable(urlStr: string, timeoutMs = 8000): Promise<{ ok: boolean; detail: string; httpStatus?: number }> {
+  private stripHtml(html: string): { title: string; text: string } {
+    const withoutScripts = html
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<svg[\s\S]*?<\/svg>/gi, '')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
+
+    const titleMatch = withoutScripts.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = (titleMatch ? titleMatch[1] : '').replace(/\s+/g, ' ').trim();
+
+    let body = withoutScripts;
+    const bodyMatch = withoutScripts.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+    if (bodyMatch) body = bodyMatch[1];
+
+    const text = body
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/p\s*>/gi, '\n')
+      .replace(/<\/li\s*>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+
+    return { title: title || '', text };
+  }
+
+  private detectCharset(res: IncomingMessage, buffer: Buffer): string {
+    const ct = (res.headers['content-type'] || '').toString().toLowerCase();
+    const m = ct.match(/charset\s*=\s*["']?([\w\-]+)/i);
+    if (m) return m[1];
+    const head = buffer.slice(0, 4096).toString('ascii');
+    const mm = head.match(/<meta[^>]+charset\s*=\s*["']?([\w\-]+)/i);
+    if (mm) return mm[1];
+    return 'utf-8';
+  }
+
+  private decodeBody(buffer: Buffer, charset: string): string {
+    const csl = charset.toLowerCase();
+    if (csl === 'utf-8' || csl === 'utf8' || csl === '') {
+      return buffer.toString('utf-8');
+    }
     try {
-      const parsed = new URL(urlStr);
-      const isHttps = parsed.protocol === 'https:';
-      const lib = isHttps ? https : http;
-      const reqOptions: http.RequestOptions | https.RequestOptions = {
-        method: 'HEAD',
-        hostname: parsed.hostname,
-        port: parsed.port ? Number(parsed.port) : (isHttps ? 443 : 80),
-        path: parsed.pathname + (parsed.search || ''),
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; PublicOpinionMonitor/1.0; +http://monitor.local)',
-          Accept: '*/*',
-        },
-        timeout: timeoutMs,
-        rejectUnauthorized: false,
-      };
+      if (csl === 'gbk' || csl === 'gb2312' || csl === 'gb18030') {
+        return buffer.toString('utf-8');
+      }
+      return buffer.toString('utf-8');
+    } catch {
+      return buffer.toString('utf-8');
+    }
+  }
 
-      const redirectCount = { value: 0 };
+  private async httpFetchText(
+    urlStr: string,
+    timeoutMs: number,
+    maxBodyBytes = 3 * 1024 * 1024,
+  ): Promise<{
+    ok: boolean;
+    detail: string;
+    failureKind?: CollectFailureKind;
+    httpStatus?: number;
+    contentType?: string;
+    finalUrl?: string;
+    rawBody?: string;
+    extractedTitle?: string;
+    extractedText?: string;
+  }> {
+    try {
+      const startUrl = new URL(urlStr);
+      const isHttps = startUrl.protocol === 'https:';
 
-      return await new Promise<{ ok: boolean; detail: string; httpStatus?: number }>((resolve) => {
-        const doRequest = (currentUrl: string) => {
-          const p = new URL(currentUrl);
+      return await new Promise((resolve) => {
+        const doRequest = (currentUrl: URL, redirectsLeft: number) => {
+          const curIsHttps = currentUrl.protocol === 'https:';
+          const lib: any = curIsHttps ? https : http;
           const opts: any = {
-            ...reqOptions,
-            hostname: p.hostname,
-            port: p.port ? Number(p.port) : (p.protocol === 'https:' ? 443 : 80),
-            path: p.pathname + (p.search || ''),
+            method: 'GET',
+            hostname: currentUrl.hostname,
+            port: currentUrl.port ? Number(currentUrl.port) : (curIsHttps ? 443 : 80),
+            path: currentUrl.pathname + (currentUrl.search || ''),
+            headers: {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36 PublicOpinionMonitor/1.0',
+              Accept:
+                'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+              'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            },
+            timeout: timeoutMs,
+            rejectUnauthorized: false,
+            followRedirect: false,
           };
-          const curLib = p.protocol === 'https:' ? https : http;
-          const req = curLib.request(opts, (res) => {
+
+          const req = lib.request(opts, (res: IncomingMessage) => {
             const status = res.statusCode || 0;
-            if ((status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && redirectCount.value < 3) {
+
+            if (
+              (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+              redirectsLeft > 0
+            ) {
               const location = res.headers.location;
               if (location) {
-                redirectCount.value += 1;
-                const next = new URL(location, currentUrl).toString();
-                res.resume();
-                doRequest(next);
-                return;
+                try {
+                  const next = new URL(location, currentUrl.toString());
+                  res.resume();
+                  doRequest(next, redirectsLeft - 1);
+                  return;
+                } catch {
+                  /* fall through */
+                }
               }
             }
-            res.resume();
-            if (status >= 200 && status < 500) {
-              resolve({ ok: true, detail: `HTTP ${status}`, httpStatus: status });
-            } else {
-              resolve({ ok: false, detail: `服务器返回异常状态码 HTTP ${status}`, httpStatus: status });
+
+            if (status < 200 || status >= 300) {
+              res.resume();
+              let kind: CollectFailureKind = 'http_status_error';
+              if (status >= 500) kind = 'http_status_error';
+              else if (status >= 400) kind = 'http_status_error';
+              else if (status === 0) kind = 'unreachable';
+              resolve({
+                ok: false,
+                detail: `HTTP ${status} ${http.STATUS_CODES[status] || ''}`.trim(),
+                failureKind: kind,
+                httpStatus: status,
+                finalUrl: currentUrl.toString(),
+              });
+              return;
             }
+
+            const ct = (res.headers['content-type'] || '').toString();
+            if (
+              !/^(text\/|application\/(xhtml|xml|json|rss|atom))/i.test(ct) &&
+              ct !== ''
+            ) {
+              res.resume();
+              resolve({
+                ok: false,
+                detail: `响应非文本内容，Content-Type: ${ct}`,
+                failureKind: 'empty_content',
+                httpStatus: status,
+                contentType: ct,
+                finalUrl: currentUrl.toString(),
+              });
+              return;
+            }
+
+            const chunks: Buffer[] = [];
+            let total = 0;
+            let aborted = false;
+            res.on('data', (chunk: Buffer) => {
+              total += chunk.length;
+              if (total > maxBodyBytes) {
+                aborted = true;
+                req.destroy();
+                return;
+              }
+              chunks.push(chunk);
+            });
+            res.on('end', () => {
+              if (aborted) return;
+              const buffer = Buffer.concat(chunks);
+              if (buffer.length < 50) {
+                resolve({
+                  ok: false,
+                  detail: `响应正文为空或内容过少(${buffer.length}字节)`,
+                  failureKind: 'empty_content',
+                  httpStatus: status,
+                  contentType: ct,
+                  finalUrl: currentUrl.toString(),
+                });
+                return;
+              }
+              const charset = this.detectCharset(res, buffer);
+              const bodyStr = this.decodeBody(buffer, charset);
+              if (!bodyStr || bodyStr.trim().length < 30) {
+                resolve({
+                  ok: false,
+                  detail: '响应解码后正文内容过少，无法提取有效舆情原文',
+                  failureKind: 'empty_content',
+                  httpStatus: status,
+                  contentType: ct,
+                  finalUrl: currentUrl.toString(),
+                });
+                return;
+              }
+              const { title, text } = this.stripHtml(bodyStr);
+              const pureText = (text || '').trim();
+              if (!pureText || pureText.length < 20) {
+                resolve({
+                  ok: false,
+                  detail: 'HTML 解析后未提取到有效文本内容',
+                  failureKind: 'empty_content',
+                  httpStatus: status,
+                  contentType: ct,
+                  finalUrl: currentUrl.toString(),
+                });
+                return;
+              }
+              resolve({
+                ok: true,
+                detail: `HTTP ${status}`,
+                httpStatus: status,
+                contentType: ct,
+                finalUrl: currentUrl.toString(),
+                rawBody: bodyStr,
+                extractedTitle: title || pureText.slice(0, 50).replace(/\s+/g, ' ').trim(),
+                extractedText: pureText,
+              });
+            });
           });
+
           req.on('timeout', () => {
             req.destroy(new Error('连接超时'));
           });
-          req.on('error', (err) => {
-            const code = (err as any).code;
-            let msg = err.message || String(err);
+          req.on('error', (err: any) => {
+            const code: string = err?.code || '';
+            let msg = err?.message || String(err);
             if (code === 'ENOTFOUND') msg = 'DNS解析失败，请检查域名是否存在';
-            else if (code === 'ECONNREFUSED') msg = '连接被拒绝，端口未开放或服务未启动';
+            else if (code === 'ECONNREFUSED') msg = '连接被拒绝，端口未开放或目标服务未启动';
             else if (code === 'ETIMEDOUT' || msg.indexOf('超时') >= 0) msg = `连接超时(${timeoutMs}ms)，服务器或网络不可达`;
             else if (code === 'EHOSTUNREACH') msg = '主机不可达';
             else if (code === 'ECONNRESET') msg = '连接被远端重置';
-            else if (code === 'CERT_HAS_EXPIRED' || code === 'DEPTH_ZERO_SELF_SIGNED_CERT' || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE')
+            else if (
+              code === 'CERT_HAS_EXPIRED' ||
+              code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+              code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'
+            )
               msg = `SSL证书异常: ${code}`;
-            resolve({ ok: false, detail: `地址访问失败: ${msg}` });
+            resolve({
+              ok: false,
+              detail: `地址访问失败: ${msg}`,
+              failureKind: 'unreachable',
+            });
           });
           req.end();
         };
-        doRequest(urlStr);
+        doRequest(startUrl, 3);
       });
     } catch (e: any) {
-      return { ok: false, detail: `URL解析失败: ${e?.message || String(e)}` };
+      return {
+        ok: false,
+        detail: `请求构造失败: ${e?.message || String(e)}`,
+        failureKind: 'unreachable',
+      };
     }
   }
 
@@ -315,17 +502,6 @@ export class DataSourceService {
     config: Record<string, any>,
   ): string[] {
     const problems: string[] = [];
-    switch (dataSource.type) {
-      case SourceTypeEnum.NEWS:
-      case SourceTypeEnum.WEIBO:
-      case SourceTypeEnum.WECHAT:
-      case SourceTypeEnum.FORUM:
-      case SourceTypeEnum.SHORT_VIDEO:
-      case SourceTypeEnum.BLOG:
-      case SourceTypeEnum.OTHER:
-      default:
-        break;
-    }
 
     if (config.pageSize !== undefined && config.pageSize !== null) {
       const n = Number(config.pageSize);
@@ -333,16 +509,10 @@ export class DataSourceService {
         problems.push(`配置项 pageSize=${config.pageSize} 不合理，建议 1~200 之间的整数`);
       }
     }
-    if (config.mockCount !== undefined && config.mockCount !== null) {
-      const n = Number(config.mockCount);
-      if (!Number.isFinite(n) || n < 1 || n > 200) {
-        problems.push(`配置项 mockCount=${config.mockCount} 不合理，建议 1~200 之间的整数`);
-      }
-    }
     if (config.timeoutMs !== undefined && config.timeoutMs !== null) {
       const n = Number(config.timeoutMs);
-      if (!Number.isFinite(n) || n < 1000 || n > 60000) {
-        problems.push(`配置项 timeoutMs=${config.timeoutMs} 不合理，建议 1000~60000 毫秒`);
+      if (!Number.isFinite(n) || n < 2000 || n > 60000) {
+        problems.push(`配置项 timeoutMs=${config.timeoutMs} 不合理，建议 2000~60000 毫秒`);
       }
     }
 
